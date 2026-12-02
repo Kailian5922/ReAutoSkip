@@ -159,9 +159,16 @@ class AutomatorViewModel constructor(val app: Application) : AndroidViewModel(ap
         }
     }
 
+    private val serviceVersion: Int by lazy {
+        val lastUpdate = runCatching {
+            app.packageManager.getPackageInfo(BuildConfig.APPLICATION_ID, 0).lastUpdateTime
+        }.getOrDefault(0L)
+        ((BuildConfig.VERSION_CODE * 31) xor (lastUpdate / 1000L).toInt()) and 0x7fffffff
+    }
+
     private val userServiceStandaloneProcessArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(BuildConfig.APPLICATION_ID, AutomatorConnection::class.java.name))
-            .processNameSuffix(serviceNameSuffix).debuggable(BuildConfig.DEBUG).version(BuildConfig.VERSION_CODE)
+            .processNameSuffix(serviceNameSuffix).debuggable(BuildConfig.DEBUG).version(serviceVersion)
     }
 
     private val deathRecipient: IBinder.DeathRecipient by lazy {
@@ -249,7 +256,18 @@ class AutomatorViewModel constructor(val app: Application) : AndroidViewModel(ap
 
     fun toggleService() {
         if (isRunning.value == true) {
+            val service = automatorService
             Shizuku.unbindUserService(userServiceStandaloneProcessArgs, userServiceConnection, true)
+            if (service != null) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    kotlinx.coroutines.delay(300)
+                    runCatching {
+                        if (service.asBinder().pingBinder()) {
+                            service.destroy()
+                        }
+                    }
+                }
+            }
         } else {
             bindService()
         }

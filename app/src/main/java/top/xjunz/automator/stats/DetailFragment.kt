@@ -87,32 +87,42 @@ class DetailFragment : DialogFragment() {
 
 
     private fun initDummyFrame() {
+        val isPortraitRecord = vm.record.portraitBounds != null
         val rect = vm.record.portraitBounds ?: vm.record.landscapeBounds ?: return
+        val rawScreenW = AutomatorApp.getScreenWidth()
+        val rawScreenH = AutomatorApp.getScreenHeight()
+        val refScreenW = if (isPortraitRecord) minOf(rawScreenW, rawScreenH) else maxOf(rawScreenW, rawScreenH)
+        val refScreenH = if (isPortraitRecord) maxOf(rawScreenW, rawScreenH) else minOf(rawScreenW, rawScreenH)
+        if (refScreenW <= 0 || refScreenH <= 0) return
+
         binding.run {
-            val dummyCloseupShrinkRatio = 3 / 4f
             dummyFrameCloseup.apply {
                 visibility = View.VISIBLE
                 layoutParams = layoutParams.apply {
-                    height = (AutomatorApp.getScreenHeight() / 4f).toInt()
+                    height = (refScreenH / 4f).toInt()
                 }
                 post {
+                    val frameW = width
+                    val frameH = height
+                    if (frameW <= 0 || frameH <= 0) return@post
+                    val scale = (frameW / refScreenW.toFloat()).coerceAtMost(3 / 4f)
+                    val targetW = (rect.width() * scale).toInt().coerceIn(1, frameW)
+                    val targetH = (rect.height() * scale).toInt().coerceIn(1, frameH)
+                    val maxX = (frameW - targetW).coerceAtLeast(0).toFloat()
+                    val maxY = (frameH - targetH).coerceAtLeast(0).toFloat()
                     dummyTargetCloseup.apply {
                         visibility = View.VISIBLE
-                        width = (rect.width() * dummyCloseupShrinkRatio).toInt()
-                        height = (rect.height() * dummyCloseupShrinkRatio).toInt()
+                        width = targetW
+                        height = targetH
                         text = vm.record.text
                         startCountDown()
-                        if (rect.centerY() < AutomatorApp.getScreenHeight() / 2) {
+                        x = (rect.left * scale).coerceIn(0f, maxX)
+                        if (rect.centerY() < refScreenH / 2) {
                             dummyFrameCloseup.setBackgroundResource(R.drawable.bg_frame_closeup_top)
-                            x = (dummyFrameCloseup.width - rect.width() * dummyCloseupShrinkRatio -
-                                    (AutomatorApp.getScreenWidth() - rect.right) * dummyCloseupShrinkRatio)
-                            y = rect.top.toFloat() * dummyCloseupShrinkRatio
+                            y = (rect.top * scale).coerceIn(0f, maxY)
                         } else {
                             dummyFrameCloseup.setBackgroundResource(R.drawable.bg_frame_closeup_bottom)
-                            x = dummyFrameCloseup.width - rect.width() * dummyCloseupShrinkRatio -
-                                    (AutomatorApp.getScreenWidth() - rect.right) * dummyCloseupShrinkRatio
-                            y = dummyFrameCloseup.height - rect.height() * dummyCloseupShrinkRatio -
-                                    (AutomatorApp.getScreenHeight() - rect.bottom) * dummyCloseupShrinkRatio
+                            y = (frameH - targetH - (refScreenH - rect.bottom) * scale).coerceIn(0f, maxY)
                         }
                     }
                 }

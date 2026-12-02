@@ -44,7 +44,7 @@ data class Record(
         val sb = StringBuilder()
         sb.append(pkgName)
             .append(";$count")
-            .append(";${text?.replace('\n', '\\')}")
+            .append(";${text?.replace('\n', '\\')?.replace(';', ',')}")
             .append(";${portraitBounds?.flattenToString()}")
             .append(";${landscapeBounds?.flattenToString()}")
             .append(";$firstTimestamp")

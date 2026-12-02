@@ -27,8 +27,8 @@ data class Result(
         .and(REASON_MASK_TRANSVERSE.inv()) and REASON_MASK_NOT_CLICKABLE.inv()
 
     private fun isReasonPatriarchal() = maskedReason ushr 31 == 1
-    private fun isReasonPortrait() = maskedReason ushr 29 and 0x1 == 1
-    private fun isReasonTransverse() = maskedReason ushr 30 and 0x1 == 1
+    fun isReasonPortrait() = maskedReason ushr 29 and 0x1 == 1
+    fun isReasonTransverse() = maskedReason ushr 30 and 0x1 == 1
     private fun isChildNotClickable() = maskedReason ushr 28 and 0x1 == 1
 
     fun getInjectionType(): Int {

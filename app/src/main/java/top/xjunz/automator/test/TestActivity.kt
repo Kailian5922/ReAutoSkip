@@ -38,6 +38,14 @@ class TestActivity : AppCompatActivity() {
                         getString(R.string.test_not_ok) + ":" + when (result.getReason()) {
                             Result.REASON_ILLEGAL_LOCATION -> getString(R.string.illegal_location)
                             Result.REASON_ILLEGAL_SIZE -> getString(R.string.illegal_size)
+                            Result.REASON_ILLEGAL_TEXT -> getString(R.string.illegal_text)
+                            Result.REASON_ILLEGAL_TARGET -> if (result.isReasonTransverse()) {
+                                getString(R.string.multiple_targets)
+                            } else {
+                                getString(R.string.cannot_find)
+                            }
+                            Result.REASON_INVISIBLE -> getString(R.string.invisible_target)
+                            Result.REASON_EDITABLE -> getString(R.string.editable_target)
                             Result.REASON_ERROR -> getString(R.string.error)
                             Result.REASON_NONE -> getString(R.string.cannot_find)
                             else -> getString(R.string.unknown_problem)
