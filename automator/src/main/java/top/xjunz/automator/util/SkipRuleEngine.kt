@@ -21,7 +21,9 @@ object SkipRuleEngine {
      */
     val SEARCH_KEYWORDS: Array<String> = arrayOf(
         "跳过",
+        "跳 过",
         "跳過",
+        "跳 過",
         "skip",
         "关闭",
         "關閉",
@@ -29,8 +31,8 @@ object SkipRuleEngine {
     )
 
     /**
-     * Unambiguous ad-SDK skip button view IDs (resource entry names) used only as a fallback
-     * when text/contentDescription search yields no valid candidate (e.g. Canvas-drawn buttons).
+     * Unambiguous ad-SDK skip button view IDs (resource entry names) used as fallback
+     * when text/contentDescription search yields no valid candidate.
      */
     val FALLBACK_AD_SKIP_VIEW_IDS: Array<String> = arrayOf(
         "tt_splash_skip_btn",
@@ -43,9 +45,28 @@ object SkipRuleEngine {
         "btn_skip_ad"
     )
 
+    /**
+     * Compliance / interactive splash-ad disclaimer markers used to confirm that the current
+     * screen is an active ad before running structural (no-text Canvas/UGen) skip matching.
+     */
+    val SPLASH_AD_MARKER_KEYWORDS: Array<String> = arrayOf(
+        "第三方应用",
+        "第三方app",
+        "跳转至详情页",
+        "落地页",
+        "扭动手机",
+        "扭一扭",
+        "摇动手机",
+        "点击或上滑",
+        "向上滑动",
+        "互动广告",
+        "省钱好物"
+    )
+
     private const val MAX_TEXT_LENGTH = 14
     private const val MAX_NON_ASCII_LETTER_COUNT = 7
     private const val MIN_TARGET_SIDE_PX = 8
+    private const val MIN_STRUCTURAL_SIDE_PX = 24
 
     // Central exclusion box: buttons strictly inside [30%, 70%] X and [25%, 75%] Y are rejected;
     // all four corners and top/bottom/left/right edge bands are allowed.
@@ -77,12 +98,24 @@ object SkipRuleEngine {
         "跳过绑定", "跳过验证", "跳过更新", "跳过片头", "跳过片尾", "跳过剧情", "跳过动画",
         "跳过开头", "跳过介绍", "跳过设置", "跳过全部", "跳过当前", "跳过本", "跳过该",
         "不再跳过", "暂不跳过", "跳过次数", "跳过记录", "跳过提示", "跳过检测", "跳过授权",
+        "跳过空白",
         "跳過此步", "跳過步驟", "跳過引導", "跳過新手", "跳過登入", "跳過註冊", "跳過綁定",
         "跳過驗證", "跳過更新", "跳過片頭", "跳過片尾", "跳過劇情", "跳過動畫", "跳過設定",
         "不再跳過", "暫不跳過",
         "skip step", "skip intro", "skip login", "skip sign", "skip setup", "skip update",
         "skip tutorial", "skip all", "skip track", "skip next", "skip prev", "skip forward",
         "skip back", "auto skip", "autoskip"
+    )
+
+    private val UNSAFE_SKIP_ID_TOKENS: Array<String> = arrayOf(
+        "video", "head", "tail", "next", "prev", "track", "intro", "login",
+        "guide", "step", "update", "setting", "switch", "check", "toggle",
+        "play", "music", "song", "chapter", "forward", "back", "rewind"
+    )
+
+    private val NON_SKIP_ACTION_TEXTS: Array<String> = arrayOf(
+        "帮助", "取消", "退出", "设置", "确定", "立即前往", "立即下载",
+        "查看详情", "去看看", "点击下载", "立即打开", "免费下载", "领券", "了解详情"
     )
 
     data class Bounds(val left: Int, val top: Int, val right: Int, val bottom: Int) {
@@ -201,10 +234,11 @@ object SkipRuleEngine {
         }
 
         val lower = normalized.lowercase(Locale.ROOT)
+        val compactLower = lower.replace(" ", "")
         val hasDigit = normalized.any { it.isDigit() }
 
         // Reject known non-ad skip phrases (onboarding, login, media player controls, etc.).
-        if (NEGATIVE_PHRASES.any { lower.contains(it) }) {
+        if (NEGATIVE_PHRASES.any { lower.contains(it) || compactLower.contains(it) }) {
             return TextCheckOutcome(
                 passed = false,
                 normalizedText = normalized,
@@ -213,7 +247,7 @@ object SkipRuleEngine {
         }
         // Reject app/setting labels like "自动跳过" when there is no countdown digit (e.g. in Shizuku list),
         // while still allowing countdown ad labels such as "5秒后自动跳过".
-        if (!hasDigit && (lower.contains("自动跳过") || lower.contains("自動跳過"))) {
+        if (!hasDigit && (compactLower.contains("自动跳过") || compactLower.contains("自動跳過"))) {
             return TextCheckOutcome(
                 passed = false,
                 normalizedText = normalized,
@@ -222,21 +256,21 @@ object SkipRuleEngine {
         }
 
         // 1. Explicit close-ad phrases: "关闭广告", "關閉廣告", "Close Ad(s)".
-        if (lower.contains("关闭广告") || lower.contains("關閉廣告") || CLOSE_AD_EN_REGEX.containsMatchIn(lower)) {
+        if (compactLower.contains("关闭广告") || compactLower.contains("關閉廣告") || CLOSE_AD_EN_REGEX.containsMatchIn(lower)) {
             return TextCheckOutcome(passed = true, normalizedText = normalized, highConfidence = true)
         }
 
-        // 2. Skip phrases: "跳过", "跳過", whole-word "skip".
-        if (lower.contains("跳过") || lower.contains("跳過") || SKIP_WORD_EN_REGEX.containsMatchIn(lower)) {
+        // 2. Skip phrases: "跳过", "跳 过", "跳過", "跳 過", whole-word "skip".
+        if (compactLower.contains("跳过") || compactLower.contains("跳過") || SKIP_WORD_EN_REGEX.containsMatchIn(lower)) {
             val highConfidence = hasDigit ||
-                    lower.contains("广告") ||
-                    lower.contains("廣告") ||
+                    compactLower.contains("广告") ||
+                    compactLower.contains("廣告") ||
                     SKIP_AD_EN_REGEX.containsMatchIn(lower)
             return TextCheckOutcome(passed = true, normalizedText = normalized, highConfidence = highConfidence)
         }
 
         // 3. Countdown + "关闭"/"關閉" (e.g. "关闭 3s", "5秒后关闭", "3 | 关闭").
-        if (lower.contains("关闭") || lower.contains("關閉")) {
+        if (compactLower.contains("关闭") || compactLower.contains("關閉")) {
             val stripped = lower.replace(SEPARATOR_REGEX, "")
             if (hasDigit && COUNTDOWN_CLOSE_REGEX.matches(stripped)) {
                 return TextCheckOutcome(passed = true, normalizedText = normalized, highConfidence = true)
@@ -477,6 +511,314 @@ object SkipRuleEngine {
                 .thenByDescending { it.input.clickable }
                 .thenBy { it.input.bounds.area }
         ).first()
+    }
+
+    /**
+     * Lightweight tree representation used for structural splash-ad fallback detection
+     * (e.g. ByteDance/Pangle Canvas-drawn circular skip buttons and UGen virtualNode templates
+     * that expose neither text nor contentDescription).
+     */
+    data class UiNodeSnapshot<T>(
+        val payload: T,
+        val nodeHash: Int,
+        val className: String,
+        val viewIdEntry: String?,
+        val text: String?,
+        val contentDescription: String?,
+        val visibleToUser: Boolean,
+        val editable: Boolean,
+        val clickable: Boolean,
+        val bounds: Bounds,
+        val childCount: Int,
+        val children: List<UiNodeSnapshot<T>> = emptyList()
+    )
+
+    data class StructuralMatch<T>(
+        val node: UiNodeSnapshot<T>,
+        val displayText: String,
+        val preferTouchInjection: Boolean
+    )
+
+    fun extractViewIdEntry(viewIdResourceName: String?): String? {
+        if (viewIdResourceName.isNullOrBlank()) return null
+        val slash = viewIdResourceName.lastIndexOf('/')
+        return if (slash >= 0 && slash + 1 < viewIdResourceName.length) {
+            viewIdResourceName.substring(slash + 1)
+        } else {
+            viewIdResourceName
+        }
+    }
+
+    fun isSafeSkipViewId(viewIdEntry: String?, allowGeneric: Boolean): Boolean {
+        if (viewIdEntry.isNullOrBlank()) return false
+        val lower = viewIdEntry.lowercase(Locale.ROOT)
+        if (FALLBACK_AD_SKIP_VIEW_IDS.any { it.equals(lower, ignoreCase = true) }) {
+            return true
+        }
+        if (!allowGeneric) return false
+        if (!lower.contains("skip")) return false
+        return UNSAFE_SKIP_ID_TOKENS.none { lower.contains(it) }
+    }
+
+    fun isSplashAdMarkerText(raw: CharSequence?): Boolean {
+        val normalized = normalizeText(raw)
+        if (normalized.isEmpty()) return false
+        val lower = normalized.lowercase(Locale.ROOT)
+        return SPLASH_AD_MARKER_KEYWORDS.any { lower.contains(it) }
+    }
+
+    private fun isCornerSkipRegion(
+        nodeBounds: Bounds,
+        windowBounds: Bounds,
+        topOnly: Boolean = false
+    ): Boolean {
+        if (nodeBounds.isEmpty || windowBounds.isEmpty) return false
+        val relCenterX = (nodeBounds.exactCenterX - windowBounds.left) / windowBounds.width.toFloat()
+        val relCenterY = (nodeBounds.exactCenterY - windowBounds.top) / windowBounds.height.toFloat()
+        if (relCenterX < 0f || relCenterX > 1f || relCenterY < 0f || relCenterY > 1f) return false
+        val inHorizontalEdge = relCenterX <= 0.30f || relCenterX >= 0.70f
+        val inVerticalCorner = if (topOnly) {
+            relCenterY <= 0.32f
+        } else {
+            relCenterY <= 0.32f || relCenterY >= 0.75f
+        }
+        return inHorizontalEdge && inVerticalCorner
+    }
+
+    private fun isCompactStructuralButton(
+        bounds: Bounds,
+        windowBounds: Bounds,
+        maxWidthRatio: Float = 0.24f,
+        maxAspectRatio: Float = 3.0f
+    ): Boolean {
+        if (bounds.isEmpty || windowBounds.isEmpty) return false
+        val w = bounds.width
+        val h = bounds.height
+        if (w < MIN_STRUCTURAL_SIDE_PX || h < MIN_STRUCTURAL_SIDE_PX) return false
+        val shortWindowSide = min(windowBounds.width, windowBounds.height)
+        val maxSide = shortWindowSide * maxWidthRatio
+        if (w > maxSide || h > maxSide) return false
+        val longSide = max(w, h).toFloat()
+        val shortSide = min(w, h).toFloat()
+        return shortSide > 0f && (longSide / shortSide) <= maxAspectRatio
+    }
+
+    private fun <T> subtreeContainsNonSkipActionText(node: UiNodeSnapshot<T>, maxDepth: Int = 3): Boolean {
+        val label = normalizeText(node.text ?: node.contentDescription)
+        if (label.isNotEmpty() && NON_SKIP_ACTION_TEXTS.any { label.contains(it) }) {
+            return true
+        }
+        if (maxDepth <= 0) return false
+        return node.children.any { subtreeContainsNonSkipActionText(it, maxDepth - 1) }
+    }
+
+    private fun <T> treeContainsSplashMarker(node: UiNodeSnapshot<T>): Boolean {
+        if (node.visibleToUser && (isSplashAdMarkerText(node.text) || isSplashAdMarkerText(node.contentDescription))) {
+            return true
+        }
+        return node.children.any { treeContainsSplashMarker(it) }
+    }
+
+    /**
+     * Structural fallback for splash ads whose skip button exposes no text/contentDescription
+     * (such as ByteDance/Pangle Canvas circular skip views and UGen virtualNode ImageViews)
+     * or only a skip resource view ID.
+     */
+    fun <T> findStructuralSplashSkipTarget(
+        root: UiNodeSnapshot<T>,
+        windowBounds: Bounds,
+        hasSplashAdMarker: Boolean,
+        allowGenericSkipId: Boolean
+    ): StructuralMatch<T>? {
+        if (windowBounds.isEmpty) return null
+
+        // 1. Safe skip viewId candidates (exact ad-SDK IDs always allowed; generic *skip* IDs
+        //    allowed when a splash marker is present or during the app-launch splash window).
+        val viewIdMatches = mutableListOf<StructuralMatch<T>>()
+        collectSafeViewIdMatches(root, windowBounds, hasSplashAdMarker || allowGenericSkipId, viewIdMatches)
+        pickUniqueStructuralMatch(viewIdMatches)?.let { return it }
+
+        val confirmedSplash = hasSplashAdMarker || treeContainsSplashMarker(root)
+        if (!confirmedSplash) return null
+
+        // 2. Interactive ad sibling: clickable compact View/Layout adjacent to "互动广告" label.
+        val interactiveMatches = mutableListOf<StructuralMatch<T>>()
+        collectInteractiveAdSiblingMatches(root, windowBounds, interactiveMatches)
+        pickUniqueStructuralMatch(interactiveMatches)?.let { return it }
+
+        // 3. ByteDance / Pangle (穿山甲) Canvas-drawn circular android.view.View skip button.
+        val csjViewMatches = mutableListOf<StructuralMatch<T>>()
+        collectPangleCanvasViewMatches(root, windowBounds, csjViewMatches)
+        pickUniqueStructuralMatch(csjViewMatches)?.let { return it }
+
+        // 4. ByteDance / Pangle UGen (virtualNode) or single-child wrapped ImageView skip button.
+        val ugenMatches = mutableListOf<StructuralMatch<T>>()
+        collectPangleUgenImageMatches(root, windowBounds, inVirtualNode = false, out = ugenMatches)
+        pickUniqueStructuralMatch(ugenMatches)?.let { return it }
+
+        return null
+    }
+
+    private fun <T> collectSafeViewIdMatches(
+        node: UiNodeSnapshot<T>,
+        windowBounds: Bounds,
+        allowGeneric: Boolean,
+        out: MutableList<StructuralMatch<T>>
+    ) {
+        if (node.visibleToUser && !node.editable && isSafeSkipViewId(node.viewIdEntry, allowGeneric)) {
+            val label = normalizeText(node.text ?: node.contentDescription)
+            val labelLower = label.lowercase(Locale.ROOT)
+            val labelSafe = label.isEmpty() || (
+                label.length <= MAX_TEXT_LENGTH &&
+                    NEGATIVE_PHRASES.none { labelLower.contains(it) } &&
+                    NON_SKIP_ACTION_TEXTS.none { label.contains(it) }
+                )
+            if (labelSafe &&
+                checkRegion(node.bounds, windowBounds).passed &&
+                checkSize(node.bounds, windowBounds).passed
+            ) {
+                val display = label.ifEmpty { "[id:${node.viewIdEntry}]" }
+                out.add(StructuralMatch(node = node, displayText = display, preferTouchInjection = false))
+            }
+        }
+        for (child in node.children) {
+            collectSafeViewIdMatches(child, windowBounds, allowGeneric, out)
+        }
+    }
+
+    private fun <T> collectInteractiveAdSiblingMatches(
+        parent: UiNodeSnapshot<T>,
+        windowBounds: Bounds,
+        out: MutableList<StructuralMatch<T>>
+    ) {
+        val children = parent.children
+        for (i in children.indices) {
+            val child = children[i]
+            val label = normalizeText(child.text ?: child.contentDescription)
+            if (child.visibleToUser && label.startsWith("互动广告")) {
+                for (offset in 1..2) {
+                    val siblingIndex = i + offset
+                    if (siblingIndex >= children.size) break
+                    val sibling = children[siblingIndex]
+                    if (!sibling.visibleToUser || sibling.editable || !sibling.clickable) continue
+                    if (sibling.childCount > 2) continue
+                    val cls = sibling.className
+                    if (!cls.endsWith("View") && !cls.endsWith("Layout")) continue
+                    if (!checkRegion(sibling.bounds, windowBounds).passed) continue
+                    if (!checkSize(sibling.bounds, windowBounds).passed) continue
+                    if (subtreeContainsNonSkipActionText(sibling, maxDepth = 2)) continue
+                    out.add(StructuralMatch(node = sibling, displayText = "[sdk:interactive_ad]", preferTouchInjection = true))
+                }
+            }
+            collectInteractiveAdSiblingMatches(child, windowBounds, out)
+        }
+    }
+
+    private fun <T> collectPangleCanvasViewMatches(
+        parent: UiNodeSnapshot<T>,
+        windowBounds: Bounds,
+        out: MutableList<StructuralMatch<T>>
+    ) {
+        val parentBlank = parent.text.isNullOrBlank() && parent.contentDescription.isNullOrBlank()
+        val parentClass = parent.className
+        val parentIsContainer = parentClass.endsWith("FrameLayout") ||
+            parentClass.endsWith("RelativeLayout") ||
+            parentClass.endsWith("ViewGroup")
+
+        val children = parent.children
+        if (parentBlank && parentIsContainer && children.size >= 2) {
+            val lastChild = children.lastOrNull()
+            val lastIsLeafTextView = lastChild != null &&
+                lastChild.className.endsWith(".TextView") &&
+                lastChild.childCount == 0
+
+            for (i in children.indices) {
+                val child = children[i]
+                if (child.className != "android.view.View") continue
+                if (!child.visibleToUser || child.editable || !child.clickable) continue
+                if (child.childCount != 0) continue
+                if (!child.text.isNullOrBlank() || !child.contentDescription.isNullOrBlank()) continue
+                if (!isCompactStructuralButton(child.bounds, windowBounds)) continue
+                if (!isCornerSkipRegion(child.bounds, windowBounds, topOnly = false)) continue
+
+                val hasTextSibling = lastIsLeafTextView ||
+                    (i + 1 < children.size && children[i + 1].className.endsWith(".TextView")) ||
+                    (i + 2 < children.size && children[i + 2].className.endsWith(".TextView")) ||
+                    (i - 1 >= 0 && children[i - 1].className.endsWith(".TextView"))
+                val hasFrameSibling = children.any { it !== child && it.className.endsWith("FrameLayout") }
+
+                if (hasTextSibling || (children.size >= 3 && hasFrameSibling)) {
+                    out.add(StructuralMatch(node = child, displayText = "[sdk:csj_view]", preferTouchInjection = true))
+                }
+            }
+        }
+
+        for (child in children) {
+            collectPangleCanvasViewMatches(child, windowBounds, out)
+        }
+    }
+
+    private fun <T> collectPangleUgenImageMatches(
+        grandparent: UiNodeSnapshot<T>,
+        windowBounds: Bounds,
+        inVirtualNode: Boolean,
+        out: MutableList<StructuralMatch<T>>
+    ) {
+        val nowInVirtualNode = inVirtualNode || grandparent.contentDescription == "virtualNode"
+        val grandparentWide = grandparent.bounds.width >= windowBounds.width * 0.65f
+        val grandparentCompactSingleWrapper = grandparent.childCount == 1 &&
+            grandparent.children.size == 1 &&
+            isCompactStructuralButton(grandparent.bounds, windowBounds, maxWidthRatio = 0.28f, maxAspectRatio = 2.5f) &&
+            !subtreeContainsNonSkipActionText(grandparent, maxDepth = 2)
+
+        for (parent in grandparent.children) {
+            val parentNowInVirtualNode = nowInVirtualNode || parent.contentDescription == "virtualNode"
+            val parentCompact = parent.childCount == 1 &&
+                parent.children.size == 1 &&
+                isCompactStructuralButton(parent.bounds, windowBounds, maxWidthRatio = 0.26f, maxAspectRatio = 2.5f)
+
+            if (parentCompact &&
+                (grandparentWide || grandparentCompactSingleWrapper) &&
+                !subtreeContainsNonSkipActionText(parent, maxDepth = 1)
+            ) {
+                val leaf = parent.children.first()
+                val leafIsIconOrView = leaf.className.endsWith(".ImageView") || leaf.className == "android.view.View"
+                if (leafIsIconOrView &&
+                    leaf.visibleToUser &&
+                    !leaf.editable &&
+                    leaf.childCount == 0 &&
+                    leaf.text.isNullOrBlank() &&
+                    leaf.contentDescription.isNullOrBlank() &&
+                    isCompactStructuralButton(leaf.bounds, windowBounds, maxWidthRatio = 0.24f, maxAspectRatio = 2.5f) &&
+                    isCornerSkipRegion(leaf.bounds, windowBounds, topOnly = true)
+                ) {
+                    // Require either ByteDance virtualNode ancestry or an explicit clickable/View target.
+                    if (parentNowInVirtualNode || leaf.clickable || parent.clickable || grandparent.clickable) {
+                        val tag = if (parentNowInVirtualNode) "[sdk:csj_ugen]" else "[sdk:splash_icon]"
+                        out.add(StructuralMatch(node = leaf, displayText = tag, preferTouchInjection = true))
+                    }
+                }
+            }
+
+            collectPangleUgenImageMatches(parent, windowBounds, nowInVirtualNode, out)
+        }
+    }
+
+    private fun <T> pickUniqueStructuralMatch(matches: List<StructuralMatch<T>>): StructuralMatch<T>? {
+        if (matches.isEmpty()) return null
+        val groups = mutableListOf<MutableList<StructuralMatch<T>>>()
+        for (item in matches) {
+            val existing = groups.firstOrNull { group ->
+                group.any { isSameVisualButton(it.node.bounds, item.node.bounds) }
+            }
+            if (existing != null) {
+                existing.add(item)
+            } else {
+                groups.add(mutableListOf(item))
+            }
+        }
+        if (groups.size != 1) return null
+        return groups.first().minByOrNull { it.node.bounds.area }
     }
 
     /**

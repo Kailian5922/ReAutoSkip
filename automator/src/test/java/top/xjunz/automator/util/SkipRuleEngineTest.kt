@@ -386,6 +386,241 @@ class SkipRuleEngineTest {
         assertTrue(tracker.recordAttempt("com.example.app", popupRect, 8000L, usedTouchInjection = false, isRetry = false))
     }
 
+    @Test
+    fun checkText_supportsSpacedSkipVariantsAndRejectsSkipBlank() {
+        assertTrue(SkipRuleEngine.checkText("跳 过").passed)
+        assertTrue(SkipRuleEngine.checkText("跳 过 5s").passed)
+        assertTrue(SkipRuleEngine.checkText("跳 過").passed)
+        assertFalse(SkipRuleEngine.checkText("跳过空白").passed)
+    }
+
+    @Test
+    fun structuralSplash_detectsPangleCanvasCircularSkipViewAndIgnoresCtaPill() {
+        // Mirrors Coolapk + ByteDance/Pangle splash ad screenshot:
+        // - Top-right CTA pill "[小红书] 立即前往 >>" with a small logo ImageView inside
+        // - Below it: Canvas-drawn circular android.view.View ("跳过" drawn on Canvas, text=null, desc=null)
+        // - Center-bottom: "向上滑动" + "跳转至详情页或第三方应用"
+        // - Bottom-left: leaf TextView "广告"
+        val ctaIcon = snap(
+            payload = "cta_logo",
+            cls = "android.widget.ImageView",
+            clickable = false,
+            bounds = Bounds(790, 120, 860, 190)
+        )
+        val ctaText = snap(
+            payload = "cta_text",
+            cls = "android.widget.TextView",
+            text = "立即前往",
+            bounds = Bounds(870, 125, 1020, 185)
+        )
+        val ctaPill = snap(
+            payload = "cta_pill",
+            cls = "android.widget.LinearLayout",
+            clickable = true,
+            bounds = Bounds(770, 110, 1060, 200),
+            children = listOf(ctaIcon, ctaText)
+        )
+        val disclaimer = snap(
+            payload = "disclaimer",
+            cls = "android.widget.TextView",
+            text = "跳转至详情页或第三方应用",
+            bounds = Bounds(260, 1560, 820, 1620)
+        )
+        val adContentFrame = snap(
+            payload = "ad_content",
+            cls = "android.widget.FrameLayout",
+            bounds = Bounds(0, 0, 1080, 1960),
+            children = listOf(ctaPill, disclaimer)
+        )
+        val canvasSkipCircle = snap(
+            payload = "csj_skip_circle",
+            cls = "android.view.View",
+            clickable = true,
+            bounds = Bounds(920, 290, 1035, 405)
+        )
+        val adBadge = snap(
+            payload = "ad_badge",
+            cls = "android.widget.TextView",
+            text = "广告",
+            bounds = Bounds(40, 1780, 160, 1830)
+        )
+        val splashRoot = snap(
+            payload = "splash_frame",
+            cls = "android.widget.FrameLayout",
+            bounds = Bounds(0, 0, 1080, 1960),
+            children = listOf(adContentFrame, canvasSkipCircle, adBadge)
+        )
+
+        val match = SkipRuleEngine.findStructuralSplashSkipTarget(
+            root = splashRoot,
+            windowBounds = portraitWindow,
+            hasSplashAdMarker = true,
+            allowGenericSkipId = true
+        )
+        assertNotNull(match)
+        assertEquals("csj_skip_circle", match!!.node.payload)
+        assertTrue(match.preferTouchInjection)
+    }
+
+    @Test
+    fun structuralSplash_detectsPangleUgenVirtualNodeImageSkipAndIgnoresCtaIcon() {
+        val window2k = Bounds(0, 0, 1440, 3200)
+        val ctaIcon = snap(
+            payload = "cta_logo",
+            cls = "android.widget.ImageView",
+            bounds = Bounds(1050, 160, 1130, 240)
+        )
+        val ctaText = snap(
+            payload = "cta_text",
+            cls = "android.widget.TextView",
+            text = "立即前往",
+            bounds = Bounds(1140, 165, 1380, 235)
+        )
+        val ctaPill = snap(
+            payload = "cta_pill",
+            cls = "android.view.ViewGroup",
+            bounds = Bounds(1030, 150, 1400, 250),
+            children = listOf(ctaIcon, ctaText)
+        )
+        val ugenSkipImage = snap(
+            payload = "ugen_skip_img",
+            cls = "android.widget.ImageView",
+            clickable = false,
+            bounds = Bounds(1220, 360, 1380, 520) // 160x160 on 2K screen
+        )
+        val skipWrapper = snap(
+            payload = "ugen_skip_wrapper",
+            cls = "android.view.ViewGroup",
+            clickable = false,
+            bounds = Bounds(1210, 350, 1390, 530),
+            children = listOf(ugenSkipImage)
+        )
+        val headerBar = snap(
+            payload = "ugen_header",
+            cls = "android.view.ViewGroup",
+            bounds = Bounds(0, 120, 1440, 560),
+            children = listOf(ctaPill, skipWrapper)
+        )
+        val swipeHint = snap(
+            payload = "swipe_hint",
+            cls = "android.widget.TextView",
+            text = "向上滑动",
+            bounds = Bounds(560, 2000, 880, 2080)
+        )
+        val virtualNode = snap(
+            payload = "virtual_node",
+            cls = "android.view.ViewGroup",
+            desc = "virtualNode",
+            bounds = Bounds(0, 0, 1440, 2600),
+            children = listOf(headerBar, swipeHint)
+        )
+
+        val match = SkipRuleEngine.findStructuralSplashSkipTarget(
+            root = virtualNode,
+            windowBounds = window2k,
+            hasSplashAdMarker = true,
+            allowGenericSkipId = true
+        )
+        assertNotNull(match)
+        assertEquals("ugen_skip_img", match!!.node.payload)
+        assertEquals("[sdk:csj_ugen]", match.displayText)
+        assertTrue(match.preferTouchInjection)
+    }
+
+    @Test
+    fun structuralSplash_detectsInteractiveAdSiblingAndSafeGenericSkipId() {
+        val badge = snap(
+            payload = "interactive_badge",
+            cls = "android.widget.TextView",
+            text = "互动广告 | 已Wi-Fi预加载",
+            bounds = Bounds(540, 90, 860, 150)
+        )
+        val skipBtn = snap(
+            payload = "interactive_skip",
+            cls = "android.widget.LinearLayout",
+            clickable = true,
+            bounds = Bounds(880, 80, 1040, 160)
+        )
+        val header = snap(
+            payload = "header",
+            cls = "android.widget.FrameLayout",
+            bounds = Bounds(0, 0, 1080, 2400),
+            children = listOf(badge, skipBtn)
+        )
+        val interactiveMatch = SkipRuleEngine.findStructuralSplashSkipTarget(
+            root = header,
+            windowBounds = portraitWindow,
+            hasSplashAdMarker = true,
+            allowGenericSkipId = true
+        )
+        assertNotNull(interactiveMatch)
+        assertEquals("interactive_skip", interactiveMatch!!.node.payload)
+
+        // Safe vs unsafe generic skip view IDs
+        assertTrue(SkipRuleEngine.isSafeSkipViewId("btn_splash_skip", allowGeneric = true))
+        assertTrue(SkipRuleEngine.isSafeSkipViewId("iv_skip", allowGeneric = true))
+        assertFalse(SkipRuleEngine.isSafeSkipViewId("iv_skip", allowGeneric = false))
+        assertTrue(SkipRuleEngine.isSafeSkipViewId("tt_splash_skip_btn", allowGeneric = false))
+        assertFalse(SkipRuleEngine.isSafeSkipViewId("video_skip_next", allowGeneric = true))
+        assertFalse(SkipRuleEngine.isSafeSkipViewId("btn_skip_intro", allowGeneric = true))
+        assertFalse(SkipRuleEngine.isSafeSkipViewId("skip_head_switch", allowGeneric = true))
+    }
+
+    @Test
+    fun structuralSplash_doesNotTriggerWithoutSplashMarkerOnNormalPages() {
+        val emptyCornerView = snap(
+            payload = "normal_corner_view",
+            cls = "android.view.View",
+            clickable = true,
+            bounds = Bounds(920, 100, 1030, 210)
+        )
+        val normalLabel = snap(
+            payload = "normal_label",
+            cls = "android.widget.TextView",
+            text = "首页推荐",
+            bounds = Bounds(40, 100, 300, 180)
+        )
+        val normalPage = snap(
+            payload = "normal_frame",
+            cls = "android.widget.FrameLayout",
+            bounds = Bounds(0, 0, 1080, 2400),
+            children = listOf(emptyCornerView, normalLabel)
+        )
+        val match = SkipRuleEngine.findStructuralSplashSkipTarget(
+            root = normalPage,
+            windowBounds = portraitWindow,
+            hasSplashAdMarker = false,
+            allowGenericSkipId = true
+        )
+        assertNull(match)
+    }
+
+    private fun snap(
+        payload: String,
+        cls: String,
+        viewId: String? = null,
+        text: String? = null,
+        desc: String? = null,
+        visible: Boolean = true,
+        editable: Boolean = false,
+        clickable: Boolean = false,
+        bounds: Bounds,
+        children: List<SkipRuleEngine.UiNodeSnapshot<String>> = emptyList()
+    ): SkipRuleEngine.UiNodeSnapshot<String> = SkipRuleEngine.UiNodeSnapshot(
+        payload = payload,
+        nodeHash = payload.hashCode(),
+        className = cls,
+        viewIdEntry = viewId,
+        text = text,
+        contentDescription = desc,
+        visibleToUser = visible,
+        editable = editable,
+        clickable = clickable,
+        bounds = bounds,
+        childCount = children.size,
+        children = children
+    )
+
     private fun candidate(
         payload: String,
         hash: Int,
