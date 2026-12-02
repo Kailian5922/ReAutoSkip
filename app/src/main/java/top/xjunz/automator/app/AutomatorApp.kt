@@ -27,6 +27,9 @@ class AutomatorApp : Application(), ViewModelStoreOwner {
         lateinit var appContext: Context
         private val metrics by lazy { appContext.resources.displayMetrics }
         fun getBasicEnvInfo(): String {
+            val lastUpdate = runCatching {
+                appContext.packageManager.getPackageInfo(BuildConfig.APPLICATION_ID, 0).lastUpdateTime
+            }.getOrDefault(0L)
             val sb = StringBuilder()
             sb.append("========Basic Env Info========")
                 .append("\nSDK_INT: ${Build.VERSION.SDK_INT}")
@@ -35,6 +38,7 @@ class AutomatorApp : Application(), ViewModelStoreOwner {
                 .append("\nMODEL: ${Build.MODEL}")
                 .append("\nVERSION_CODE: ${BuildConfig.VERSION_CODE}")
                 .append("\nVERSION_NAME: ${BuildConfig.VERSION_NAME}")
+                .append("\nAPK_UPDATED_AT: ${if (lastUpdate > 0L) top.xjunz.automator.util.formatTime(lastUpdate) else "unknown"}")
                 .append("\nRESOLUTION: ${metrics.widthPixels}x${metrics.heightPixels}")
                 .append("\nDENSITY: ${metrics.density}")
             if (Shizuku.pingBinder()) {

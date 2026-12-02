@@ -1087,8 +1087,13 @@ class AutomatorConnection : IAutomatorConnection.Stub() {
     }
 
 
+    private val destroying = java.util.concurrent.atomic.AtomicBoolean(false)
+
     override fun destroy() {
+        if (!destroying.compareAndSet(false, true)) return
         try {
+            monitoring = false
+            cancelPendingActionVerify()
             uiAutomationHidden.disconnect()
         } catch (t: Throwable) {
             dumpError(t)
