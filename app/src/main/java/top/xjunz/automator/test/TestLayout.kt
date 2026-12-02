@@ -132,7 +132,8 @@ class TestLayout @JvmOverloads constructor(
             val parentWidth = this@TestLayout.width
             width = nextWidth
             if (left + nextWidth - parentWidth > 0) {
-                curTargetPosition!!.x = parentWidth - nextWidth
+                val pos = curTargetPosition ?: Point(left, top).also { curTargetPosition = it }
+                pos.x = (parentWidth - nextWidth).coerceAtLeast(0)
                 skipTarget.requestLayout()
             }
         }
@@ -143,7 +144,8 @@ class TestLayout @JvmOverloads constructor(
             val nextHeight = ((fraction * 3 + 1) * initialHeight).toInt()
             height = nextHeight
             if (top + nextHeight - bottomPanel.top > 0) {
-                curTargetPosition!!.y = bottomPanel.top - nextHeight
+                val pos = curTargetPosition ?: Point(left, top).also { curTargetPosition = it }
+                pos.y = (bottomPanel.top - nextHeight).coerceAtLeast(0)
                 skipTarget.requestLayout()
             }
         }

@@ -15,10 +15,12 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import dev.rikka.tools.refine.Refine
 import rikka.shizuku.SystemServiceHelper
 import top.xjunz.automator.model.Result
 import top.xjunz.automator.util.Records
+import top.xjunz.automator.util.SkipRuleEngine
 import top.xjunz.automator.util.formatCurrentTime
 import java.io.*
 import java.util.*
@@ -37,9 +39,19 @@ class AutomatorConnection : IAutomatorConnection.Stub() {
 
     companion object {
         private const val APPLICATION_ID = "top.xjunz.automator"
+        private const val SHIZUKU_MANAGER_ID = "moe.shizuku.privileged.api"
+        private const val MAX_ANCESTOR_CLICK_DEPTH = 3
+        private const val ROOT_FALLBACK_INTERVAL_MS = 150L
+        private const val TOUCH_CLICK_DURATION_MS = 30L
         const val TAG = "automator"
         const val MAX_RECORD_COUNT: Short = 500
-        val SKIP_KEYWORD:Array<String> = arrayOf("跳过", "skip")
+        val SKIP_KEYWORD: Array<String> = SkipRuleEngine.SEARCH_KEYWORDS
+    }
+
+    private enum class RootCheckStatus {
+        CLICKED,
+        THROTTLED,
+        NOT_FOUND
     }
 
     private lateinit var uiAutomationHidden: UiAutomationHidden
@@ -81,9 +93,28 @@ class AutomatorConnection : IAutomatorConnection.Stub() {
         }
     }
 
-    private val launcherName by lazy {
-        IPackageManager.Stub.asInterface(SystemServiceHelper.getSystemService("package"))
-            ?.getHomeActivities(arrayListOf())?.packageName
+    private val launcherName: String? by lazy {
+        runCatching {
+            IPackageManager.Stub.asInterface(SystemServiceHelper.getSystemService("package"))
+                ?.getHomeActivities(arrayListOf())?.packageName
+        }.onFailure {
+            log("Failed to resolve launcher package: ${it.message}")
+        }.getOrNull()
+    }
+
+    private fun isIgnoredPackage(packageName: String?): Boolean {
+        if (packageName.isNullOrEmpty()) return true
+        //ignore the launcher app
+        if (packageName == launcherName) return true
+        //ignore the android framework
+        if (packageName == "android") return true
+        //ignore android build-in apps
+        if (packageName.startsWith("com.android")) return true
+        //ignore the host app
+        if (packageName == APPLICATION_ID) return true
+        //ignore Shizuku manager to avoid clicking our own app label ("自动跳过") inside its list
+        if (packageName == SHIZUKU_MANAGER_ID) return true
+        return false
     }
 
     private fun log(any: Any?, queued: Boolean = true) {
@@ -121,39 +152,85 @@ class AutomatorConnection : IAutomatorConnection.Stub() {
         log(t.stackTraceToString())
     }
 
+    private fun safeRootInActiveWindow(): AccessibilityNodeInfo? {
+        return runCatching { uiAutomation.rootInActiveWindow }.getOrNull()
+    }
+
     override fun startMonitoring() {
-        var distinct = false
-        var oldPkgName: String? = null
-        uiAutomation.serviceInfo = uiAutomation.serviceInfo.apply {
-            eventTypes = AccessibilityEvent.TYPE_WINDOWS_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-            flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        val clickTracker = SkipRuleEngine.ClickTracker()
+        var lastEventPkgName: String? = null
+        var lastRootFallbackTimeMs = 0L
+
+        val serviceInfo = (uiAutomation.serviceInfo ?: AccessibilityServiceInfo()).apply {
+            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            flags = flags or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                    AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
+        uiAutomation.serviceInfo = serviceInfo
         checkResult = Result()
         uiAutomation.setOnAccessibilityEventListener listener@{ event ->
             try {
-                val packageName = event.packageName?.toString() ?: return@listener
-                if (oldPkgName != packageName) distinct = true
-                oldPkgName = packageName
-                val source = event.source ?: return@listener
-                //ignore the launcher app
-                if (packageName == launcherName) return@listener
-                //ignore the android framework
-                if (packageName == "android") return@listener
-                //ignore android build-in apps
-                if (packageName.startsWith("com.android")) return@listener
-                //ignore the host app
-                if (packageName == APPLICATION_ID) return@listener
-                //start checking
-                checkSource(source, checkResult.apply { reset() }, true)
-                //to avoid repeated increments, increment only when distinct
-                if (checkResult.passed && distinct) {
-                    skippingCount++
-                    distinct = false
-                    records.putResult(checkResult)
+                val eventType = event.eventType
+                val eventSource = runCatching { event.source }.getOrNull()
+                val now = SystemClock.uptimeMillis()
+
+                var activeRoot: AccessibilityNodeInfo? = null
+                val eventPkg = event.packageName?.toString()
+                    ?: eventSource?.packageName?.toString()
+                    ?: run {
+                        activeRoot = safeRootInActiveWindow()
+                        activeRoot?.packageName?.toString()
+                    }
+
+                if (eventPkg != null && eventPkg != lastEventPkgName) {
+                    clickTracker.onPackageChanged(eventPkg)
+                    lastEventPkgName = eventPkg
                 }
+
+                checkResult.reset()
+                if (!isIgnoredPackage(eventPkg)) {
+                    val isWindowTransition = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                            eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                    var status = RootCheckStatus.NOT_FOUND
+
+                    // Fast path for content updates: inspect the changed subtree first.
+                    if (!isWindowTransition && eventSource != null) {
+                        status = checkRoot(eventSource, checkResult.apply { reset() }, true, clickTracker, now)
+                    }
+
+                    // Always inspect the active window root on window transitions (and periodically
+                    // as fallback on content updates) so static ads and sibling skip buttons are found.
+                    if (status == RootCheckStatus.NOT_FOUND &&
+                        (isWindowTransition || eventSource == null || now - lastRootFallbackTimeMs >= ROOT_FALLBACK_INTERVAL_MS)
+                    ) {
+                        val root = activeRoot ?: safeRootInActiveWindow().also { activeRoot = it }
+                        if (root != null) {
+                            val rootPkg = root.packageName?.toString()
+                            if (!isIgnoredPackage(rootPkg)) {
+                                if (rootPkg != null && rootPkg != lastEventPkgName) {
+                                    clickTracker.onPackageChanged(rootPkg)
+                                    lastEventPkgName = rootPkg
+                                }
+                                lastRootFallbackTimeMs = now
+                                status = checkRoot(root, checkResult.apply { reset() }, true, clickTracker, now)
+                            }
+                        }
+                    }
+
+                    // On window transitions, also inspect top application overlay/dialog windows.
+                    if (status == RootCheckStatus.NOT_FOUND && isWindowTransition) {
+                        checkOverlayApplicationWindows(activeRoot, checkResult, clickTracker, now)
+                    }
+                }
+
                 //should dump result after incrementing skipping count, cuz we need to
                 //dump the latest count
-                if (checkResult.getReason() != Result.REASON_ILLEGAL_TARGET) {
+                val reason = checkResult.getReason()
+                if (checkResult.passed || (reason != Result.REASON_ILLEGAL_TARGET && reason != Result.REASON_NONE)) {
                     //dump only when the result is distinct
                     if (lastResultHash != checkResult.hashCode()) {
                         dumpResult(checkResult, true)
@@ -164,12 +241,34 @@ class AutomatorConnection : IAutomatorConnection.Stub() {
                 checkResult.maskReason(Result.REASON_ERROR)
                 dumpError(t)
             } finally {
-                event.recycle()
+                runCatching { event.recycle() }
             }
         }
         serviceStartTimestamp = System.currentTimeMillis()
         monitoring = true
         log("The monitoring is started at ${formatCurrentTime()}")
+    }
+
+    private fun checkOverlayApplicationWindows(
+        alreadyCheckedRoot: AccessibilityNodeInfo?,
+        result: Result,
+        clickTracker: SkipRuleEngine.ClickTracker,
+        nowMs: Long
+    ): RootCheckStatus {
+        val windows = runCatching { uiAutomation.windows }.getOrNull() ?: return RootCheckStatus.NOT_FOUND
+        var inspected = 0
+        for (window in windows.sortedByDescending { it.layer }) {
+            if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            if (root == alreadyCheckedRoot) continue
+            val pkg = root.packageName?.toString()
+            if (isIgnoredPackage(pkg)) continue
+            val status = checkRoot(root, result.apply { reset() }, true, clickTracker, nowMs)
+            if (status != RootCheckStatus.NOT_FOUND) return status
+            inspected++
+            if (inspected >= 2) break
+        }
+        return RootCheckStatus.NOT_FOUND
     }
 
     override fun isMonitoring() = monitoring
@@ -238,14 +337,11 @@ class AutomatorConnection : IAutomatorConnection.Stub() {
         handler.post {
             val standaloneResult = Result()
             try {
-                val possibleAccessibilityNodeInfo:MutableList<AccessibilityNodeInfo> = mutableListOf()
-                SKIP_KEYWORD.forEach {
-                    possibleAccessibilityNodeInfo.addAll(uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText(it))
-                }
-                for(it in possibleAccessibilityNodeInfo) {
-                    // skip the EditText
-                    if(it.isEditable) continue
-                    checkSource(it, standaloneResult.apply { reset() }, false)
+                val root = safeRootInActiveWindow()
+                if (root != null) {
+                    checkRoot(root, standaloneResult, inject = false, clickTracker = null, nowMs = SystemClock.uptimeMillis())
+                } else {
+                    standaloneResult.maskReason(Result.REASON_NONE)
                 }
             } catch (t: Throwable) {
                 dumpError(t)
@@ -265,132 +361,346 @@ class AutomatorConnection : IAutomatorConnection.Stub() {
      * Inject a mock finger click event via [UiAutomation.injectInputEvent] into a specific [rect],
      * corresponding to [Result.INJECTION_EVENT].
      */
-    private fun injectFingerClickEvent(rect: Rect) {
+    private fun injectFingerClickEvent(rect: Rect): Boolean {
+        val x = rect.exactCenterX()
+        val y = rect.exactCenterY()
         val downTime = SystemClock.uptimeMillis()
         val downAction = MotionEvent.obtain(
-            downTime, downTime, MotionEvent.ACTION_DOWN,
-            rect.exactCenterX(), rect.exactCenterY(), 0
-        )
-        downAction.source = InputDevice.SOURCE_TOUCHSCREEN
-        uiAutomation.injectInputEvent(downAction, true)
-        val upAction = MotionEvent.obtain(downAction).apply { action = MotionEvent.ACTION_UP }
-        uiAutomation.injectInputEvent(upAction, true)
-        upAction.recycle()
-        downAction.recycle()
+            downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0
+        ).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        val downOk = try {
+            uiAutomation.injectInputEvent(downAction, true)
+        } finally {
+            downAction.recycle()
+        }
+        if (!downOk) return false
+        // Brief realistic press duration so ad SDKs do not ignore 0ms synthetic taps.
+        SystemClock.sleep(TOUCH_CLICK_DURATION_MS)
+        val upTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 15L)
+        val upAction = MotionEvent.obtain(
+            downTime, upTime, MotionEvent.ACTION_UP, x, y, 0
+        ).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        return try {
+            uiAutomation.injectInputEvent(upAction, true)
+        } finally {
+            upAction.recycle()
+        }
+    }
+
+    private fun isAllowedWindowType(node: AccessibilityNodeInfo): Boolean {
+        val window = runCatching { node.window }.getOrNull() ?: return true
+        return window.type == AccessibilityWindowInfo.TYPE_APPLICATION
+    }
+
+    private fun resolveWindowBounds(
+        node: AccessibilityNodeInfo,
+        root: AccessibilityNodeInfo
+    ): Rect? {
+        val rect = Rect()
+        runCatching {
+            node.window?.getBoundsInScreen(rect)
+        }
+        if (!rect.isEmpty) return rect
+        runCatching {
+            root.getBoundsInScreen(rect)
+        }
+        if (!rect.isEmpty) return rect
+        var current: AccessibilityNodeInfo? = runCatching { node.parent }.getOrNull()
+        var top: AccessibilityNodeInfo? = null
+        var depth = 0
+        while (current != null && depth < 32) {
+            val cur = current
+            top = cur
+            current = runCatching { cur.parent }.getOrNull()
+            depth++
+        }
+        top?.let {
+            runCatching { it.getBoundsInScreen(rect) }
+        }
+        return rect.takeIf { !it.isEmpty }
+    }
+
+    private fun findAdjacentCountdownSibling(
+        node: AccessibilityNodeInfo,
+        windowBounds: SkipRuleEngine.Bounds
+    ): String? {
+        val parent = runCatching { node.parent }.getOrNull() ?: return null
+        val childCount = parent.childCount
+        if (childCount !in 2..3) return null
+        val parentRect = Rect().also { runCatching { parent.getBoundsInScreen(it) } }
+        if (!SkipRuleEngine.checkSize(parentRect.toBounds(), windowBounds).passed) return null
+        for (i in 0 until childCount) {
+            val child = runCatching { parent.getChild(i) }.getOrNull() ?: continue
+            if (child == node || !child.isVisibleToUser) continue
+            val siblingLabel = child.text?.takeIf { it.isNotBlank() }
+                ?: child.contentDescription?.takeIf { it.isNotBlank() }
+                ?: continue
+            if (SkipRuleEngine.isPureCountdownText(siblingLabel)) {
+                return SkipRuleEngine.normalizeText(siblingLabel)
+            }
+        }
+        return null
+    }
+
+    private fun collectTextCandidates(
+        root: AccessibilityNodeInfo
+    ): List<SkipRuleEngine.CandidateInput<AccessibilityNodeInfo>> {
+        val uniqueNodes = LinkedHashSet<AccessibilityNodeInfo>()
+        for (keyword in SkipRuleEngine.SEARCH_KEYWORDS) {
+            val found = runCatching { root.findAccessibilityNodeInfosByText(keyword) }.getOrNull()
+            if (!found.isNullOrEmpty()) {
+                uniqueNodes.addAll(found)
+            }
+        }
+        if (uniqueNodes.isEmpty()) return emptyList()
+
+        val candidates = ArrayList<SkipRuleEngine.CandidateInput<AccessibilityNodeInfo>>(uniqueNodes.size)
+        for (node in uniqueNodes) {
+            if (!isAllowedWindowType(node)) continue
+            val textProp = node.text?.takeIf { it.isNotBlank() }
+            val contentDesc = node.contentDescription?.takeIf { it.isNotBlank() }
+            var rawLabel: CharSequence? = textProp ?: contentDesc
+            val fromTextProp = textProp != null
+
+            val windowRect = resolveWindowBounds(node, root)
+            val windowBounds = windowRect?.toBounds()
+
+            // Pair bare "关闭"/"關閉" with a sibling countdown node inside a compact button container.
+            if (rawLabel != null && windowBounds != null && SkipRuleEngine.isBareCloseText(rawLabel)) {
+                val siblingCountdown = findAdjacentCountdownSibling(node, windowBounds)
+                if (siblingCountdown != null) {
+                    rawLabel = "${SkipRuleEngine.normalizeText(rawLabel)} $siblingCountdown"
+                }
+            }
+
+            val nodeRect = Rect().also { runCatching { node.getBoundsInScreen(it) } }
+            candidates.add(
+                SkipRuleEngine.CandidateInput(
+                    payload = node,
+                    nodeHash = node.hashCode(),
+                    visibleToUser = node.isVisibleToUser,
+                    editable = node.isEditable,
+                    rawText = rawLabel,
+                    fromTextProperty = fromTextProp,
+                    skipTextCheck = false,
+                    clickable = node.isClickable,
+                    bounds = nodeRect.toBounds(),
+                    windowBounds = windowBounds
+                )
+            )
+        }
+        return candidates
+    }
+
+    private fun collectFallbackViewIdCandidates(
+        root: AccessibilityNodeInfo,
+        pkgName: String
+    ): List<SkipRuleEngine.CandidateInput<AccessibilityNodeInfo>> {
+        val uniqueNodes = LinkedHashMap<AccessibilityNodeInfo, String>()
+        for (idEntry in SkipRuleEngine.FALLBACK_AD_SKIP_VIEW_IDS) {
+            val fullId = "$pkgName:id/$idEntry"
+            val found = runCatching { root.findAccessibilityNodeInfosByViewId(fullId) }.getOrNull()
+            if (!found.isNullOrEmpty()) {
+                for (node in found) {
+                    uniqueNodes.putIfAbsent(node, idEntry)
+                }
+            }
+        }
+        if (uniqueNodes.isEmpty()) return emptyList()
+
+        val candidates = ArrayList<SkipRuleEngine.CandidateInput<AccessibilityNodeInfo>>(uniqueNodes.size)
+        for ((node, idEntry) in uniqueNodes) {
+            if (!isAllowedWindowType(node)) continue
+            val textProp = node.text?.takeIf { it.isNotBlank() }
+            val contentDesc = node.contentDescription?.takeIf { it.isNotBlank() }
+            val rawLabel: CharSequence? = textProp ?: contentDesc
+            val windowBounds = resolveWindowBounds(node, root)?.toBounds()
+            val nodeRect = Rect().also { runCatching { node.getBoundsInScreen(it) } }
+            candidates.add(
+                SkipRuleEngine.CandidateInput(
+                    payload = node,
+                    nodeHash = node.hashCode(),
+                    visibleToUser = node.isVisibleToUser,
+                    editable = node.isEditable,
+                    rawText = rawLabel,
+                    fromTextProperty = textProp != null,
+                    skipTextCheck = true,
+                    fallbackLabel = "[id:$idEntry]",
+                    clickable = node.isClickable,
+                    bounds = nodeRect.toBounds(),
+                    windowBounds = windowBounds
+                )
+            )
+        }
+        return candidates
+    }
+
+    private fun findClickableAncestor(
+        node: AccessibilityNodeInfo,
+        windowBounds: SkipRuleEngine.Bounds
+    ): Pair<AccessibilityNodeInfo, Rect>? {
+        var current: AccessibilityNodeInfo? = runCatching { node.parent }.getOrNull()
+        var depth = 0
+        while (current != null && depth < MAX_ANCESTOR_CLICK_DEPTH) {
+            val cur = current
+            val ancestorRect = Rect().also { runCatching { cur.getBoundsInScreen(it) } }
+            if (cur.isClickable && SkipRuleEngine.checkSize(ancestorRect.toBounds(), windowBounds).passed) {
+                return cur to ancestorRect
+            }
+            current = runCatching { cur.parent }.getOrNull()
+            depth++
+        }
+        return null
     }
 
     /**
-     * Launch a standalone check finding whether a [source] node contains but one single legal target
-     * to be skipped.
+     * Check whether [root] contains a valid ad-skip target and optionally click it.
      *
-     * @param source the source node used to find the possible target
-     * @param result the result of this check
+     * @param root the node subtree or window root to inspect
+     * @param result the result object populated with check metadata
      * @param inject should inject click to the detected legal target or not
+     * @param clickTracker optional cooldown/escalation tracker for live monitoring
+     * @param nowMs current uptime milliseconds
      */
-    private fun checkSource(source: AccessibilityNodeInfo, result: Result, inject: Boolean) {
-        result.pkgName = source.packageName.toString()
-        val possibleAccessibilityNodeInfo:MutableList<AccessibilityNodeInfo> = mutableListOf()
-        SKIP_KEYWORD.forEach {
-            possibleAccessibilityNodeInfo.addAll(source.findAccessibilityNodeInfosByText(it))
+    private fun checkRoot(
+        root: AccessibilityNodeInfo,
+        result: Result,
+        inject: Boolean,
+        clickTracker: SkipRuleEngine.ClickTracker?,
+        nowMs: Long
+    ): RootCheckStatus {
+        if (!isAllowedWindowType(root)) {
+            result.maskReason(Result.REASON_ILLEGAL_TARGET or Result.REASON_MASK_PORTRAIT)
+            return RootCheckStatus.NOT_FOUND
         }
-        possibleAccessibilityNodeInfo.run {
-            when (size) {
-                0 -> result.maskReason(Result.REASON_ILLEGAL_TARGET or Result.REASON_MASK_PORTRAIT)
-                1 -> checkNode(first(), result, inject)
-                else -> result.maskReason(Result.REASON_ILLEGAL_TARGET or Result.REASON_MASK_TRANSVERSE)
-            }
-        }
-    }
+        val pkgName = root.packageName?.toString()
+        result.pkgName = pkgName
 
-    private fun checkNode(node: AccessibilityNodeInfo, result: Result, inject: Boolean) {
-        result.nodeHash = node.hashCode()
-        if (!node.isVisibleToUser) {
-            result.maskReason(Result.REASON_INVISIBLE)
-            return
-        }
-        if (node.isEditable){
-            result.maskReason(Result.REASON_EDITABLE)
-            return
-        }
-        if (!checkText(node.text, result)) return
-        val nodeRect = Rect().also { node.getBoundsInScreen(it) }
-        result.bounds = nodeRect
-        val windowRect = Rect().also { node.window.getBoundsInScreen(it) }
-        if (!checkRegion(nodeRect, windowRect, result)) return
-        if (!checkSize(nodeRect, windowRect, result)) return
-        //it's enough strict to confirm a target after all these checks, so we consider any node
-        //reaching here as passed. Node click-ability is not a sufficient criteria for check.
-        result.passed = true
-        if (node.isClickable) {
-            if (inject) node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        } else {
-            result.maskReason(Result.REASON_MASK_NOT_CLICKABLE)
-            node.parent?.run {
-                val parentBounds = Rect().also { getBoundsInScreen(it) }
-                result.parentBounds = parentBounds
-                if (isClickable && checkSize(parentBounds, windowRect, result)) {
-                    result.bounds = parentBounds
-                    if (inject) performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    return
+        val textCandidates = collectTextCandidates(root)
+        var selection = SkipRuleEngine.selectTarget(textCandidates)
+
+        // Fallback to well-known ad-SDK view IDs (e.g. Canvas-drawn skip buttons without text).
+        if (selection !is SkipRuleEngine.SelectionResult.Selected && !pkgName.isNullOrEmpty()) {
+            val idCandidates = collectFallbackViewIdCandidates(root, pkgName)
+            if (idCandidates.isNotEmpty()) {
+                val idSelection = SkipRuleEngine.selectTarget(idCandidates)
+                if (idSelection is SkipRuleEngine.SelectionResult.Selected) {
+                    selection = idSelection
                 }
             }
-            //the parent has its fault when reaches this step
-            result.maskReason(Result.REASON_MASK_PARENT)
-            if (inject) injectFingerClickEvent(nodeRect)
         }
-    }
 
-    private fun checkText(text: CharSequence, result: Result): Boolean {
-        result.text = text.trim().toString()
-        if (text.length > 10) {
-            result.maskReason(Result.REASON_ILLEGAL_TEXT or Result.REASON_MASK_TRANSVERSE)
-            return false
-        }
-        if (text.filter { it > '~' }.count() > 4) {
-            result.maskReason(Result.REASON_ILLEGAL_TEXT or Result.REASON_MASK_PORTRAIT)
-            return false
-        }
-        return true
-    }
-
-    private fun checkRegion(nodeRect: Rect, windowRect: Rect, result: Result): Boolean {
-        if (/*nodeRect.exactCenterX() > windowRect.width() / 4f &&*/ nodeRect.exactCenterX() < windowRect.width() / 3f * 2) {
-            result.maskReason(Result.REASON_ILLEGAL_LOCATION or Result.REASON_MASK_TRANSVERSE)
-            return false
-        }
-//        if (nodeRect.exactCenterY() > windowRect.height() / 4f && nodeRect.exactCenterY() < windowRect.height() / 3f * 2) {
-//            result.maskReason(Result.REASON_ILLEGAL_LOCATION or Result.REASON_MASK_PORTRAIT)
-//            return false
-//        }
-        return true
-    }
-
-    private fun checkSize(nodeRect: Rect, windowRect: Rect, result: Result): Boolean {
-        val nw = nodeRect.width().coerceAtLeast(nodeRect.height())
-        val nh = nodeRect.width().coerceAtMost(nodeRect.height())
-        val isPortrait = windowRect.width() < windowRect.height()
-        result.portrait = isPortrait
-        if (isPortrait) {
-            if (nw == 0 || nw >= windowRect.width() / 3) {
-                result.maskReason(Result.REASON_ILLEGAL_SIZE or Result.REASON_MASK_TRANSVERSE)
-                return false
+        return when (selection) {
+            is SkipRuleEngine.SelectionResult.Failed -> {
+                selection.representative?.let { rep ->
+                    result.nodeHash = rep.input.nodeHash
+                    result.text = rep.displayText
+                    result.bounds = rep.input.bounds.toRect()
+                    result.portrait = rep.portrait
+                }
+                result.maskReason(selection.failReason)
+                RootCheckStatus.NOT_FOUND
             }
-            if (nh == 0 || nh >= windowRect.height() / 8) {
-                result.maskReason(Result.REASON_ILLEGAL_SIZE or Result.REASON_MASK_PORTRAIT)
-                return false
+            is SkipRuleEngine.SelectionResult.Selected -> {
+                handleSelectedCandidate(selection.candidate, pkgName, result, inject, clickTracker, nowMs)
+            }
+        }
+    }
+
+    private fun handleSelectedCandidate(
+        validated: SkipRuleEngine.ValidatedCandidate<AccessibilityNodeInfo>,
+        pkgName: String?,
+        result: Result,
+        inject: Boolean,
+        clickTracker: SkipRuleEngine.ClickTracker?,
+        nowMs: Long
+    ): RootCheckStatus {
+        val node = validated.input.payload
+        val nodeRect = validated.input.bounds.toRect()
+        result.pkgName = pkgName
+        result.nodeHash = validated.input.nodeHash
+        result.text = validated.displayText.replace(';', ',')
+        result.portrait = validated.portrait
+        result.bounds = nodeRect
+
+        val clickableNode: AccessibilityNodeInfo?
+        val clickRect: Rect
+        if (node.isClickable) {
+            clickableNode = node
+            clickRect = nodeRect
+        } else {
+            result.maskReason(Result.REASON_MASK_NOT_CLICKABLE)
+            val ancestor = findClickableAncestor(node, validated.windowBounds)
+            if (ancestor != null) {
+                clickableNode = ancestor.first
+                clickRect = ancestor.second
+                result.parentBounds = ancestor.second
+                result.bounds = ancestor.second
+            } else {
+                clickableNode = null
+                clickRect = nodeRect
+                runCatching { node.parent }.getOrNull()?.let { parent ->
+                    result.parentBounds = Rect().also { runCatching { parent.getBoundsInScreen(it) } }
+                }
+                result.maskReason(Result.REASON_MASK_PARENT)
+            }
+        }
+
+        if (!inject) {
+            result.passed = true
+            return RootCheckStatus.CLICKED
+        }
+
+        val resolvedPkg = pkgName ?: ""
+        val directive = clickTracker?.evaluate(resolvedPkg, clickRect.toBounds(), nowMs)
+            ?: SkipRuleEngine.ClickTracker.Directive.Click(forceTouchInjection = false, isRetry = false)
+
+        if (directive is SkipRuleEngine.ClickTracker.Directive.Throttle) {
+            result.reset()
+            return RootCheckStatus.THROTTLED
+        }
+
+        val clickDirective = directive as SkipRuleEngine.ClickTracker.Directive.Click
+        var usedTouch = false
+        if (!clickDirective.forceTouchInjection && clickableNode != null) {
+            val actionSucceeded = runCatching {
+                clickableNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }.getOrDefault(false)
+            if (!actionSucceeded) {
+                result.maskReason(Result.REASON_MASK_NOT_CLICKABLE or Result.REASON_MASK_PARENT)
+                injectFingerClickEvent(clickRect)
+                usedTouch = true
             }
         } else {
-            if (nw == 0 || nw > windowRect.width() / 6) {
-                result.maskReason(Result.REASON_ILLEGAL_SIZE or Result.REASON_MASK_TRANSVERSE)
-                return false
-            }
-            if (nh == 0 || nh > windowRect.height() / 4) {
-                result.maskReason(Result.REASON_ILLEGAL_SIZE or Result.REASON_MASK_PORTRAIT)
-                return false
-            }
+            result.maskReason(Result.REASON_MASK_NOT_CLICKABLE or Result.REASON_MASK_PARENT)
+            injectFingerClickEvent(clickRect)
+            usedTouch = true
         }
-        return true
+
+        result.passed = true
+        val shouldCount = clickTracker?.recordAttempt(
+            pkgName = resolvedPkg,
+            bounds = clickRect.toBounds(),
+            nowMs = nowMs,
+            usedTouchInjection = usedTouch,
+            isRetry = clickDirective.isRetry
+        ) ?: true
+        if (shouldCount) {
+            skippingCount++
+            records.putResult(result)
+        }
+        return RootCheckStatus.CLICKED
     }
+
+    private fun Rect.toBounds(): SkipRuleEngine.Bounds =
+        SkipRuleEngine.Bounds(left, top, right, bottom)
+
+    private fun SkipRuleEngine.Bounds.toRect(): Rect =
+        Rect(left, top, right, bottom)
 
     /**
      * Truncate the file's length to 0 and seek its r/w position to 0, namely, clear its content.
